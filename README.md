@@ -25,10 +25,15 @@ https://raw.githubusercontent.com/whypuss/whymusic-sources/main/whymusicall.js
 
 | 檔案 | 說明 |
 |------|------|
-| `whymusic.js` | 子音源 netease / joox，。含跨子源救援與繁簡歸一化 |
-| `whymusicall.js` | 子源較多 |
+| `whymusic.js` | 子音源 `netease / joox`，含跨子源救援、繁簡歸一化、歌曲與專輯搜尋 |
+| `whymusicall.js` | 子音源 `joox / netease / bilibili`（對齊 GD 2026-09-16 官方可用清單，已移除 `kuwo` 以節省 5 分鐘 50 次配額），含跨子源救援、繁簡歸一化、歌曲與專輯搜尋 |
 
 兩支可以並存安裝，互不覆蓋（platform 名稱不同）。
+
+## API 出處與免責聲明
+
+- 上游公開 API 出處：**GD音乐台 (music.gdstudio.xyz)**（`https://music-api.gdstudio.xyz/api.php`）。
+- 本倉庫插件僅供個人學習與技術研究參考，嚴禁商業使用或未經授權之大規模抓取；實際可用音源與頻率限制（5 分鐘內不超過 50 次請求）以上游官方公告為準。
 
 ## 插件介面
 

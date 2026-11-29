@@ -2,7 +2,14 @@
 /**
  * WhyMusic 聚合音源插件（自給自足版）
  *
- * 由瀏覽器直接呼叫上游 GD Music API，不經過本站後端。
+ * 由瀏覽器直接呼叫上游 GD 音樂台公開 API（https://music-api.gdstudio.xyz/api.php），
+ * 不經過本站後端。
+ * API 出處：GD音乐台 (music.gdstudio.xyz)，僅供學習參考，嚴禁商業使用。
+ *
+ * 2026-09-16 官方文件動態規格：
+ *   - 當前可用音樂源：netease、joox、bilibili（本檔取主力 netease / joox，每次搜尋僅耗 2 次配額）
+ *   - 當前訪問頻率限制：5 分鐘內不超 50 次請求
+ *   - 搜尋回傳 id（track_id），url_id 已廢棄；types=url 回傳實際音質 br 與 size
  *
  * 為什麼改成直連（2026-08-19）：
  *   原本搜尋／音源／歌詞／封面全走本站後端 /api/why-*，由後端扇出到子音源。
@@ -163,6 +170,11 @@ function hostHasBackend() {
 async function fetchJson(url) {
     const response = await fetch(url);
     const text = await response.text();
+    if (response.status === 429 || response.status === 503) {
+        throw new Error(
+            "HTTP " + response.status + "（上游頻率限制或暫時不可用，GD API 限制 5 分鐘 50 次）",
+        );
+    }
     let data;
     try {
         data = JSON.parse(text);
@@ -233,7 +245,7 @@ function normalizeSong(raw, fallbackSource) {
         ? raw.artist.filter(Boolean).join(" / ")
         : String(raw.artist || "");
     return {
-        id: String(raw.url_id || raw.id || ""),
+        id: String(raw.id || raw.url_id || ""),
         title: String(raw.name || ""),
         artist,
         album: String(raw.album || ""),
@@ -293,7 +305,10 @@ async function searchAll(keyword, page, count) {
 // ── 音源 ────────────────────────────────────────────────────────────
 async function getSubSourceUrl(songId, source, bitrate) {
     const data = await gdRequest("url", { source, id: songId, br: bitrate });
-    return (data && data.url) || "";
+    return {
+        url: (data && data.url) || "",
+        br: Number(data && data.br) || 0,
+    };
 }
 
 /**
@@ -313,12 +328,12 @@ function bitrateLadder(requested) {
     return ladder;
 }
 
-/** 依階梯逐級嘗試，回傳第一個拿到的 URL 與它實際用的位元率 */
+/** 依階梯逐級嘗試，回傳第一個拿到的 URL 與它實際用的位元率（優先回報上游 br） */
 async function getUrlWithFallback(songId, source, bitrate) {
     for (const br of bitrateLadder(bitrate)) {
         try {
-            const url = await getSubSourceUrl(songId, source, br);
-            if (url) return { url, bitrate: br };
+            const res = await getSubSourceUrl(songId, source, br);
+            if (res && res.url) return { url: res.url, bitrate: res.br > 0 ? res.br : br };
         } catch (err) {
             console.error("[why] url failed " + source + "/" + songId + " br=" + br + ": " + err.message);
         }
@@ -422,24 +437,70 @@ function albumToItem(raw) {
 }
 
 /**
- * 專輯搜尋。有後端時打本站端點（後端已經歸一化好，直接用）；
- * 沒有後端則直連網易雲並自己歸一化。
+ * 專輯搜尋。以網易雲端點為主（正常時不多耗 GD 配額）；
+ * 若失敗或為空則退回 GD 官方 *_album 查詢。
  */
 async function searchAlbums(keyword, page, count) {
-    if (hostHasBackend()) {
-        const data = await neteaseRequest(
-            "/api/why-album-search?kw=" + encodeURIComponent(keyword) +
-            "&page=" + page + "&limit=" + count,
-        );
-        return (data && data.data) || [];
+    try {
+        if (hostHasBackend()) {
+            const data = await neteaseRequest(
+                "/api/why-album-search?kw=" + encodeURIComponent(keyword) +
+                "&page=" + page + "&limit=" + count,
+            );
+            if (data && data.data && data.data.length > 0) return data.data;
+        } else {
+            const offset = (Math.max(1, page) - 1) * count;
+            const data = await neteaseRequest(
+                "/api/search/get?s=" + encodeURIComponent(keyword) +
+                "&type=10&limit=" + count + "&offset=" + offset,
+            );
+            const albums = (data && data.result && data.result.albums) || [];
+            const list = albums.map(albumToItem).filter(Boolean);
+            if (list.length > 0) return list;
+        }
+    } catch (err) {
+        console.warn("[why] netease album search failed, fallback to GD _album: " + err.message);
     }
-    const offset = (Math.max(1, page) - 1) * count;
-    const data = await neteaseRequest(
-        "/api/search/get?s=" + encodeURIComponent(keyword) +
-        "&type=10&limit=" + count + "&offset=" + offset,
+
+    const settled = await Promise.allSettled(
+        SUB_SOURCES.map(source => gdRequest("search", {
+            source: source + "_album",
+            name: keyword,
+            count: count || PAGE_SIZE,
+            pages: page || 1,
+        })),
     );
-    const albums = (data && data.result && data.result.albums) || [];
-    return albums.map(albumToItem).filter(Boolean);
+    const fallbackAlbums = [];
+    const seen = new Set();
+    for (let i = 0; i < settled.length; i++) {
+        const res = settled[i];
+        if (res.status !== "fulfilled" || !Array.isArray(res.value) || res.value.length === 0) continue;
+        const src = SUB_SOURCES[i];
+        const tracks = res.value.map(raw => normalizeSong(raw, src));
+        const first = res.value[0];
+        const albumName = String(first.album || keyword);
+        const artists = Array.isArray(first.artist)
+            ? first.artist.filter(Boolean).join(" / ")
+            : String(first.artist || "");
+        const key = normalizeName(albumName) + "::" + normalizeName(artists);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        fallbackAlbums.push({
+            id: String(first.id || albumName) + "::" + src,
+            title: albumName,
+            artist: artists,
+            album: albumName,
+            // types=pic 回傳 JSON 而非圖片位址，不能直接當 artwork URL；保留 picId 由 getMusicArtwork 處理
+            artwork: "",
+            picId: first.pic_id ? String(first.pic_id) : "",
+            platform: PLATFORM,
+            subSource: src,
+            worksNum: tracks.length,
+            musicList: tracks,
+            type: "album",
+        });
+    }
+    return fallbackAlbums;
 }
 
 // ── 推薦 ────────────────────────────────────────────────────────────
@@ -595,12 +656,12 @@ async function recommend(category, limit, seed) {
 
 module.exports = {
     platform: PLATFORM,
-    version: "1.10.3",
-    author: "musicweb",
+    version: "1.11.0",
+    author: "musicweb（API：GD音乐台 music.gdstudio.xyz）",
     // 同一首歌在不同子音源的 id 不同，需連同 subSource 才唯一
     primaryKey: ["id", "subSource"],
     cacheControl: "no-cache",
-    // 歌曲走 GD 聚合（netease+joox），專輯走網易雲公開端點（GD 沒有專輯類型）
+    // 歌曲走 GD 聚合（netease+joox），專輯以網易雲為主並以 GD *_album 備援
     supportedSearchType: ["music", "album"],
 
     async search(query, page, type) {
@@ -618,19 +679,35 @@ module.exports = {
     },
 
     /**
-     * 專輯曲目。回傳的是 netease 曲目，所以照現有的播放鏈路就能播 ——
-     * 不需要逐首跨源比對（那才是專輯功能上次被移除的真正原因：當時唯一的
-     * 專輯來源是 audiomack，它的曲目在部分地區播不出來、又無從救援）。
+     * 專輯曲目。若有備援搜尋內嵌的 musicList 直接回傳；否則走網易雲端點，
+     * 失敗時再退回 GD *_album。
      */
     async getAlbumInfo(albumItem) {
-        if (hostHasBackend()) {
-            const data = await neteaseRequest(
-                "/api/why-album?id=" + encodeURIComponent(albumItem.id));
-            return { musicList: (data && data.data) || [] };
+        if (albumItem.musicList && albumItem.musicList.length > 0) {
+            return { musicList: albumItem.musicList };
         }
-        const data = await neteaseRequest("/api/v1/album/" + encodeURIComponent(albumItem.id));
-        const songs = (data && data.songs) || [];
-        return { musicList: songs.map(trackToItem).filter(Boolean) };
+        try {
+            if (hostHasBackend()) {
+                const data = await neteaseRequest(
+                    "/api/why-album?id=" + encodeURIComponent(albumItem.id));
+                if (data && data.data && data.data.length > 0) return { musicList: data.data };
+            } else {
+                const data = await neteaseRequest("/api/v1/album/" + encodeURIComponent(albumItem.id));
+                const songs = (data && data.songs) || [];
+                const list = songs.map(trackToItem).filter(Boolean);
+                if (list.length > 0) return { musicList: list };
+            }
+        } catch (err) {
+            console.warn("[why] netease getAlbumInfo failed, fallback to GD _album: " + err.message);
+        }
+        const sub = albumItem.subSource || SUB_SOURCES[0];
+        const data = await gdRequest("search", {
+            source: sub + "_album",
+            name: albumItem.album || albumItem.title,
+            count: 50,
+        });
+        const tracks = Array.isArray(data) ? data.map(raw => normalizeSong(raw, sub)) : [];
+        return { musicList: tracks };
     },
 
     async getMediaSource(musicItem, quality) {

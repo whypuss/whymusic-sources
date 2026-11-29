@@ -1,30 +1,18 @@
 "use strict";
 /**
- * WhyMusicAll 聚合音源插件（自 sealure/joy-tune 提取，2026-08-22）
+ * WhyMusicAll 聚合音源插件（對齊 GD 音樂台 2026-09-16 官方規格）
  *
- * 這不是本站原生的音源，而是把 joy-tune（一個 Flutter 音樂 App，
- * https://github.com/sealure/joy-tune）實際使用的音源組合搬過來，包成
- * musicweb 的插件格式。與 plugins/whymusic.js 並存，互不覆蓋。
+ * API 出處：GD音乐台 (music.gdstudio.xyz)（https://music-api.gdstudio.xyz/api.php），
+ * 僅供學習參考，嚴禁商業使用。
  *
- * joy-tune 的音源是怎麼來的（提取過程的結論，記在這裡免得日後重查）：
- *   - 它的 GdMusicClient 打的同樣是 GD Music API（music-api.gdstudio.xyz），
- *     source 只是查詢參數；架構上支援「每個子源指向不同 API 伺服器」。
- *   - 子源清單由它自己的後端下發（GET va.1hub.ccwu.cc/api/v1/config/music-sources，
- *     2026-08-22 實測回應）：joox(1) → netease(2) → kuwo(3) → bilibili(4)，
- *     默認 joox，四個源的 url 全部指向同一個 GD API —— 所以「joy-tune 的源」
- *     實質就是 GD API + 這個子源組合與優先次序。
- *   - 它的客戶端寫死同一份兜底清單（其註解：2026-08-09 實測僅這 4 源回 200，
- *     其餘回 HTTP 400 "Value of 'source' is not supported."）。
- *
- * 與 whymusic.js 的差異只有子源組合：這裡是 joox / netease / kuwo / bilibili
- * （joox 優先），whymusic 是 netease / joox。kuwo 與 bilibili 在 GD 上游不保證
- * 穩定（GD 公告的穩定源動態變化，kuwo 曾因 DMCA 下架過）—— 按需求「不管能不能
- * 用」照樣收錄，壞了就是該子源搜不到／解不出，不影響其餘子源。
- *
- * 其餘管線（直連 + 代理退路、快取、繁簡歸一化、音質降級階梯、跨源救援、推薦）
- * 沿用 whymusic.js 的做法 —— 那些是「在這個播放器裡活下來」需要的水電，
- * 不是 joy-tune 的東西。joy-tune 另有專輯搜尋（source 加 _album 後綴）與
- * 自家後端的推薦系統，前者本播放器的歌曲流程用不到、後者不屬於音源，皆未搬。
+ * 2026-09-16 變更記錄：
+ *   - 依 GD 官方公告「當前可用音樂源：netease、joox、bilibili」，將 SUB_SOURCES
+ *     調整為 ["joox", "netease", "bilibili"]，移除暫不開放的 kuwo 以節省 25% 限流配額
+ *     （官方限制 5 分鐘內不超過 50 次請求）。
+ *   - 搜尋改為優先採用未廢棄的 raw.id（track_id），url_id 僅作相容回退。
+ *   - types=url 優先回報上游實際音質 br。
+ *   - 補齊專輯搜尋（網易雲為主 + GD *_album 備援）與 getRecommend(category, limit, seed)
+ *     的 seed 與 caption 回報。
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 
@@ -33,10 +21,10 @@ const PAGE_SIZE = 20;
 
 const GD_API = "https://music-api.gdstudio.xyz/api.php";
 /**
- * 子音源與優先次序，照抄 joy-tune 後端 2026-08-22 下發的配置（joox 默認、
- * 數字越小越優先）。搜尋按此順序交錯合併，播放解析失敗時也按此順序跨源救援。
+ * 子音源與優先次序，對齊 GD 音樂台 2026-09-16 官方全部可用源（joox 優先）。
+ * 搜尋按此順序交錯合併，播放解析失敗時也按此順序跨源救援。
  */
-const SUB_SOURCES = ["joox", "netease", "kuwo", "bilibili"];
+const SUB_SOURCES = ["joox", "netease", "bilibili"];
 /**
  * 音質階梯（kbps）。GD 上游實測支援這五檔（見 whymusic.js 同名常數的註記）。
  * joy-tune 自己的會話默認是 128，但那是它 App 的設定，不是上游的限制 ——
@@ -46,16 +34,19 @@ const BITRATES = [128, 192, 320, 740, 999];
 const DEFAULT_BITRATE = 320;
 
 // ── 推薦分類與榜單 ID ──────────────────────────────────────────────────
-// joy-tune 的推薦來自它自家後端的資料庫，不是音源的一部分，搬不了。但本播放器
-// 把推薦視為音源的能力（沒裝音源就沒有推薦），所以這裡沿用 whymusic.js 的
-// 網易雲榜單方案，讓單獨安裝這支插件時推薦頁不至於一片空白。
-// 各榜單 ID 的說明見 plugins/whymusic.js 的 CATEGORIES 註解。
+// 各榜單 ID 與 caption 的說明見 whymusic.js 的 CATEGORIES 註解。
 const CATEGORIES = {
-    hot: { label: "熱門", list: "3778678", orders: ["chart"] },
-    cantonese: { label: "粵語", list: "5097494848", orders: ["chart", "pop"] },
-    cpop: { label: "中文", list: "3779629", orders: ["chart"] },
-    kpop: { label: "Kpop", list: "745956260", orders: ["chart"] },
-    western: { label: "歐美", list: "2809513713", orders: ["chart"] },
+    hot: { label: "熱門", caption: "網易雲熱歌榜", list: "3778678", orders: ["chart"] },
+    cantonese: {
+        label: "粵語", caption: "香港叱咤903專業推介（最新＋熱門）",
+        list: "5097494848", orders: ["chart", "pop"],
+    },
+    cpop: { label: "中文", caption: "網易雲新歌榜", list: "3779629", orders: ["chart"] },
+    kpop: { label: "Kpop", caption: "網易雲韓語榜", list: "745956260", orders: ["chart"] },
+    western: {
+        label: "歐美", caption: "網易雲歐美熱歌榜",
+        list: "2809513713", orders: ["chart"],
+    },
 };
 const DEFAULT_CATEGORY = "cantonese";
 
@@ -131,6 +122,11 @@ function hostHasBackend() {
 async function fetchJson(url) {
     const response = await fetch(url);
     const text = await response.text();
+    if (response.status === 429 || response.status === 503) {
+        throw new Error(
+            "HTTP " + response.status + "（上游頻率限制或暫時不可用，GD API 限制 5 分鐘 50 次）",
+        );
+    }
     let data;
     try {
         data = JSON.parse(text);
@@ -195,7 +191,7 @@ function normalizeSong(raw, fallbackSource) {
         ? raw.artist.filter(Boolean).join(" / ")
         : String(raw.artist || "");
     return {
-        id: String(raw.url_id || raw.id || ""),
+        id: String(raw.id || raw.url_id || ""),
         title: String(raw.name || ""),
         artist,
         album: String(raw.album || ""),
@@ -226,8 +222,7 @@ async function searchAll(keyword, page, count) {
         return [];
     });
     // 全部子源都失敗要拋錯，不能與「查無此歌」混成同一片空白 —— 教訓見 whymusic.js。
-    // 這裡子源多了 kuwo / bilibili 兩個「不保證能用」的，個別失敗屬於常態，
-    // 只要有任何一源活著就照常出結果。
+    // bilibili 曲庫或格式有時與其餘源不同，個別失敗只要仍有存活源就照常回傳。
     if (settled.every(r => r.status === "rejected")) {
         throw new Error(
             "所有子音源都失敗：" +
@@ -254,7 +249,10 @@ async function searchAll(keyword, page, count) {
 // ── 音源 ────────────────────────────────────────────────────────────
 async function getSubSourceUrl(songId, source, bitrate) {
     const data = await gdRequest("url", { source, id: songId, br: bitrate });
-    return (data && data.url) || "";
+    return {
+        url: (data && data.url) || "",
+        br: Number(data && data.br) || 0,
+    };
 }
 
 /** 音質降級階梯：requested → 320 → 128。理由見 whymusic.js 同名函式。 */
@@ -266,12 +264,12 @@ function bitrateLadder(requested) {
     return ladder;
 }
 
-/** 依階梯逐級嘗試，回傳第一個拿到的 URL 與它實際用的位元率 */
+/** 依階梯逐級嘗試，回傳第一個拿到的 URL 與它實際用的位元率（優先回報上游 br） */
 async function getUrlWithFallback(songId, source, bitrate) {
     for (const br of bitrateLadder(bitrate)) {
         try {
-            const url = await getSubSourceUrl(songId, source, br);
-            if (url) return { url, bitrate: br };
+            const res = await getSubSourceUrl(songId, source, br);
+            if (res && res.url) return { url: res.url, bitrate: res.br > 0 ? res.br : br };
         } catch (err) {
             console.error("[whymusicall] url failed " + source + "/" + songId + " br=" + br + ": " + err.message);
         }
@@ -316,7 +314,7 @@ async function resolveUrl(opts) {
     return null;
 }
 
-// ── 推薦 ────────────────────────────────────────────────────────────
+// ── 專輯與共用轉換 ───────────────────────────────────────────────────
 /**
  * 網易雲圖床支援 ?param=寬y高 取縮圖。榜單封面原圖一張 2~3MB，一頁列表
  * 幾十張就是幾十 MB —— 光封面就能拖垮冷啟動與流量。列表縮圖 300 已夠
@@ -330,7 +328,37 @@ function thumb(picUrl) {
     return url.replace(/^http:/, "https:")
         + (url.includes("?") ? "&" : "?") + "param=300y300";
 }
-/** 網易雲榜單曲目 → MusicItem（缺 id 或歌名的丟掉） */
+
+async function neteaseRequest(path) {
+    const cacheKey = "netease:" + path;
+    const cached = cacheGet(cacheKey);
+    if (cached !== undefined) return cached;
+
+    const data = hostHasBackend()
+        ? await fetchJson(path)
+        : await fetchJson("https://music.163.com" + path);
+    cacheSet(cacheKey, data, TTL.playlist || 600e3);
+    return data;
+}
+
+function albumToItem(raw) {
+    if (!raw || !raw.id || !raw.name) return null;
+    const artists = (raw.artists || (raw.artist ? [raw.artist] : []))
+        .map(a => a && a.name).filter(Boolean).join(" / ");
+    return {
+        id: String(raw.id),
+        title: String(raw.name),
+        artist: artists,
+        album: String(raw.name),
+        artwork: thumb(raw.picUrl || raw.blurPicUrl),
+        platform: PLATFORM,
+        subSource: "netease",
+        worksNum: Number(raw.size) || 0,
+        type: "album",
+    };
+}
+
+/** 網易雲榜單/專輯曲目 → MusicItem（缺 id 或歌名的丟掉） */
 function trackToItem(track) {
     const title = String(track.name || "");
     if (!track.id || !title) return null;
@@ -349,6 +377,73 @@ function trackToItem(track) {
         type: "music",
     };
 }
+
+async function searchAlbums(keyword, page, count) {
+    try {
+        if (hostHasBackend()) {
+            const data = await neteaseRequest(
+                "/api/why-album-search?kw=" + encodeURIComponent(keyword) +
+                "&page=" + page + "&limit=" + count,
+            );
+            if (data && data.data && data.data.length > 0) return data.data;
+        } else {
+            const offset = (Math.max(1, page) - 1) * count;
+            const data = await neteaseRequest(
+                "/api/search/get?s=" + encodeURIComponent(keyword) +
+                "&type=10&limit=" + count + "&offset=" + offset,
+            );
+            const albums = (data && data.result && data.result.albums) || [];
+            const list = albums.map(albumToItem).filter(Boolean);
+            if (list.length > 0) return list;
+        }
+    } catch (e) {
+        console.warn("[whymusicall] netease album search failed, fallback to GD _album:", e);
+    }
+
+    const sources = ["joox", "netease"];
+    const settled = await Promise.allSettled(
+        sources.map(source => gdRequest("search", {
+            source: source + "_album",
+            name: keyword,
+            count: count || 30,
+            pages: page || 1,
+        })),
+    );
+    const fallbackAlbums = [];
+    const seen = new Set();
+    for (let i = 0; i < settled.length; i++) {
+        const res = settled[i];
+        if (res.status === "fulfilled" && Array.isArray(res.value) && res.value.length > 0) {
+            const src = sources[i];
+            const tracks = res.value.map(raw => normalizeSong(raw, src));
+            const first = res.value[0];
+            const albumName = String(first.album || keyword);
+            const artists = Array.isArray(first.artist)
+                ? first.artist.filter(Boolean).join(" / ")
+                : String(first.artist || "");
+            const key = normalizeName(albumName) + "::" + normalizeName(artists);
+            if (!seen.has(key)) {
+                seen.add(key);
+                fallbackAlbums.push({
+                    id: String(first.id || albumName) + "::" + src,
+                    title: albumName,
+                    artist: artists,
+                    album: albumName,
+                    artwork: "",
+                    picId: first.pic_id ? String(first.pic_id) : "",
+                    platform: PLATFORM,
+                    subSource: src,
+                    worksNum: tracks.length,
+                    musicList: tracks,
+                    type: "album",
+                });
+            }
+        }
+    }
+    return fallbackAlbums;
+}
+
+// ── 推薦 ────────────────────────────────────────────────────────────
 
 /** 一份榜單按指定順序排列（chart 原序 / pop 熱度降序），見 whymusic.js */
 function sortTracks(tracks, order) {
@@ -431,19 +526,52 @@ async function recommend(category, limit, seed) {
 
 module.exports = {
     platform: PLATFORM,
-    version: "1.0.3",
-    author: "musicweb（音源組合提取自 sealure/joy-tune）",
+    version: "1.2.0",
+    author: "musicweb（API：GD音乐台 music.gdstudio.xyz）",
     // 同一首歌在不同子音源的 id 不同，需連同 subSource 才唯一
     primaryKey: ["id", "subSource"],
     cacheControl: "no-cache",
-    supportedSearchType: ["music"],
+    supportedSearchType: ["music", "album"],
 
-    async search(query, page) {
-        const list = await searchAll(query, page || 1, PAGE_SIZE);
+    async search(query, page, type) {
+        const p = page || 1;
+        if (type === "album") {
+            const albums = await searchAlbums(query, p, PAGE_SIZE);
+            return { isEnd: albums.length < PAGE_SIZE, data: albums };
+        }
+        const list = await searchAll(query, p, PAGE_SIZE);
         return {
             isEnd: list.length < PAGE_SIZE,
             data: list,
         };
+    },
+
+    async getAlbumInfo(albumItem) {
+        if (albumItem.musicList && albumItem.musicList.length > 0) {
+            return { musicList: albumItem.musicList };
+        }
+        try {
+            if (hostHasBackend()) {
+                const data = await neteaseRequest(
+                    "/api/why-album?id=" + encodeURIComponent(albumItem.id));
+                if (data && data.data && data.data.length > 0) return { musicList: data.data };
+            } else {
+                const data = await neteaseRequest("/api/v1/album/" + encodeURIComponent(albumItem.id));
+                const songs = (data && data.songs) || [];
+                const list = songs.map(trackToItem).filter(Boolean);
+                if (list.length > 0) return { musicList: list };
+            }
+        } catch (e) {
+            console.warn("[whymusicall] netease getAlbumInfo failed, fallback:", e);
+        }
+        const sub = albumItem.subSource || "joox";
+        const data = await gdRequest("search", {
+            source: sub + "_album",
+            name: albumItem.album || albumItem.title,
+            count: 50,
+        });
+        const tracks = Array.isArray(data) ? data.map(raw => normalizeSong(raw, sub)) : [];
+        return { musicList: tracks };
     },
 
     async getMediaSource(musicItem, quality) {
@@ -483,7 +611,11 @@ module.exports = {
 
     async getRecommend(category, limit, seed) {
         const size = Number(limit) > 0 ? Math.floor(Number(limit)) : 40;
-        return { data: await recommend(category || DEFAULT_CATEGORY, size) };
+        const key = category in CATEGORIES ? category : DEFAULT_CATEGORY;
+        return {
+            data: await recommend(key, size, seed),
+            caption: CATEGORIES[key].caption,
+        };
     },
 
 };
